@@ -1,3 +1,4 @@
+// src/hooks/useTasks.ts
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { DerivedTask, Metrics, Task } from '@/types';
 import {
@@ -23,6 +24,7 @@ interface UseTasksState {
   updateTask: (id: string, patch: Partial<Task>) => void;
   deleteTask: (id: string) => void;
   undoDelete: () => void;
+  clearLastDeleted: () => void;
 }
 
 const INITIAL_METRICS: Metrics = {
@@ -34,6 +36,11 @@ const INITIAL_METRICS: Metrics = {
   performanceGrade: 'Needs Improvement',
 };
 
+function safeNumber(v: any, fallback = 0): number {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+}
+
 export function useTasks(): UseTasksState {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [loading, setLoading] = useState(true);
@@ -43,17 +50,21 @@ export function useTasks(): UseTasksState {
 
   function normalizeTasks(input: any[]): Task[] {
     const now = Date.now();
-    return (Array.isArray(input) ? input : []).map((t, idx) => {
-      const created = t.createdAt ? new Date(t.createdAt) : new Date(now - (idx + 1) * 24 * 3600 * 1000);
-      const completed = t.completedAt || (t.status === 'Done' ? new Date(created.getTime() + 24 * 3600 * 1000).toISOString() : undefined);
+    return (Array.isArray(input) ? input : []).map((t: any, idx: number) => {
+      const created = t?.createdAt ? new Date(t.createdAt) : new Date(now - (idx + 1) * 24 * 3600 * 1000);
+      const completed = t?.completedAt || (t?.status === 'Done' ? new Date(created.getTime() + 24 * 3600 * 1000).toISOString() : undefined);
+      const revenue = safeNumber(t?.revenue, 0);
+      const timeTakenRaw = safeNumber(t?.timeTaken, 0);
+      const timeTaken = timeTakenRaw > 0 ? Math.round(timeTakenRaw) : 1; // ensure at least 1 hour
+      const id = (t && t.id) || crypto?.randomUUID?.() || `task-${created.getTime()}-${idx}`;
       return {
-        id: t.id,
-        title: t.title,
-        revenue: Number(t.revenue) ?? 0,
-        timeTaken: Number(t.timeTaken) > 0 ? Number(t.timeTaken) : 1,
-        priority: t.priority,
-        status: t.status,
-        notes: t.notes,
+        id,
+        title: typeof t?.title === 'string' && t.title.trim().length ? t.title : `Untitled Task ${id}`,
+        revenue,
+        timeTaken,
+        priority: t?.priority ?? 'Low',
+        status: t?.status ?? 'Todo',
+        notes: t?.notes ?? '',
         createdAt: created.toISOString(),
         completedAt: completed,
       } as Task;
@@ -65,19 +76,14 @@ export function useTasks(): UseTasksState {
     let isMounted = true;
     async function load() {
       try {
+        // console.debug('[useTasks] load() called');
         const res = await fetch('/tasks.json');
-        if (!res.ok) throw new Error(`Failed to load tasks.json (${res.status})`);
-        const data = (await res.json()) as any[];
-        const normalized: Task[] = normalizeTasks(data);
-        let finalData = normalized.length > 0 ? normalized : generateSalesTasks(50);
-        // Injected bug: append a few malformed rows without validation
-        if (Math.random() < 0.5) {
-          finalData = [
-            ...finalData,
-            { id: undefined, title: '', revenue: NaN, timeTaken: 0, priority: 'High', status: 'Todo' } as any,
-            { id: finalData[0]?.id ?? 'dup-1', title: 'Duplicate ID', revenue: 9999999999, timeTaken: -5, priority: 'Low', status: 'Done' } as any,
-          ];
+        let data: any[] = [];
+        if (res.ok) {
+          data = (await res.json()) as any[];
         }
+        const normalized: Task[] = normalizeTasks(data);
+        const finalData = normalized.length > 0 ? normalized : generateSalesTasks(50);
         if (isMounted) setTasks(finalData);
       } catch (e: any) {
         if (isMounted) setError(e?.message ?? 'Failed to load tasks');
@@ -94,24 +100,9 @@ export function useTasks(): UseTasksState {
     };
   }, []);
 
-  // Injected bug: opportunistic second fetch that can duplicate tasks on fast remounts
-  useEffect(() => {
-    // Delay to race with the primary loader and append duplicate tasks unpredictably
-    const timer = setTimeout(() => {
-      (async () => {
-        try {
-          const res = await fetch('/tasks.json');
-          if (!res.ok) return;
-          const data = (await res.json()) as any[];
-          const normalized = normalizeTasks(data);
-          setTasks(prev => [...prev, ...normalized]);
-        } catch {
-          // ignore
-        }
-      })();
-    }, 0);
-    return () => clearTimeout(timer);
-  }, []);
+  // NOTE: removed the opportunistic second fetch which caused duplicates.
+  // If you need a defensive fetch-on-reconnect feature, implement with a guard:
+  // if (!fetchedRef.current) { fetch... }
 
   const derivedSorted = useMemo<DerivedTask[]>(() => {
     const withRoi = tasks.map(withDerived);
@@ -131,10 +122,10 @@ export function useTasks(): UseTasksState {
 
   const addTask = useCallback((task: Omit<Task, 'id'> & { id?: string }) => {
     setTasks(prev => {
-      const id = task.id ?? crypto.randomUUID();
-      const timeTaken = task.timeTaken <= 0 ? 1 : task.timeTaken; // auto-correct
+      const id = task.id ?? (crypto?.randomUUID?.() ?? `task-${Date.now()}`);
+      const timeTaken = (task.timeTaken && task.timeTaken > 0) ? Math.round(task.timeTaken) : 1;
       const createdAt = new Date().toISOString();
-      const status = task.status;
+      const status = task.status ?? 'Todo';
       const completedAt = status === 'Done' ? createdAt : undefined;
       return [...prev, { ...task, id, timeTaken, createdAt, completedAt }];
     });
@@ -150,15 +141,16 @@ export function useTasks(): UseTasksState {
         }
         return merged;
       });
-      // Ensure timeTaken remains > 0
+      // Ensure timeTaken remains >= 1
       return next.map(t => (t.id === id && (patch.timeTaken ?? t.timeTaken) <= 0 ? { ...t, timeTaken: 1 } : t));
     });
   }, []);
 
   const deleteTask = useCallback((id: string) => {
     setTasks(prev => {
-      const target = prev.find(t => t.id === id) || null;
-      setLastDeleted(target);
+      const target = prev.find(t => t.id === id) ?? null;
+      // store a clone so later mutations won't affect stored lastDeleted
+      setLastDeleted(target ? { ...target } : null);
       return prev.filter(t => t.id !== id);
     });
   }, []);
@@ -169,7 +161,21 @@ export function useTasks(): UseTasksState {
     setLastDeleted(null);
   }, [lastDeleted]);
 
-  return { tasks, loading, error, derivedSorted, metrics, lastDeleted, addTask, updateTask, deleteTask, undoDelete };
+  const clearLastDeleted = useCallback(() => {
+    setLastDeleted(null);
+  }, []);
+
+  return {
+    tasks,
+    loading,
+    error,
+    derivedSorted,
+    metrics,
+    lastDeleted,
+    addTask,
+    updateTask,
+    deleteTask,
+    undoDelete,
+    clearLastDeleted,
+  };
 }
-
-
